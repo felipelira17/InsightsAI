@@ -1,0 +1,19 @@
+.env
+venv/
+__pycache__/
+*.pyc
+
+# Outras credenciais
+.env.*
+.streamlit/secrets.toml
+
+# Ambiente virtual
+.venv/
+
+# Arquivos temporários
+*.log
+.DS_Store
+
+# Dados e resultados locais das análises
+/analises_avulsas/*.csv
+/analises_avulsas/*.txt
