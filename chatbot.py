@@ -23,6 +23,7 @@ DEFAULT_MODEL = "openai/gpt-oss-120b"
 MAX_ROWS = 500
 MAX_SQL_CHARS = 12000
 SYSTEM_SCHEMAS = {"information_schema", "pg_catalog"}
+BUSINESS_SCHEMAS = {"dw", "financeiro", "geral", "rh", "vendas"}
 
 BLOCKED_SQL = re.compile(
     r"\b(insert|update|delete|drop|alter|create|truncate|grant|revoke|"
@@ -44,7 +45,14 @@ def _groq(messages, max_tokens=1200, temperature=0):
 
     api_key = os.getenv("GROQ_API_KEY") or os.getenv("GROQ_API_KEY_INSIGHTSAI")
     if not api_key:
-        raise RuntimeError("Configure GROQ_API_KEY no arquivo .env.")
+        try:
+            api_key = st.secrets.get("GROQ_API_KEY") or st.secrets.get("GROQ_API_KEY_INSIGHTSAI")
+        except Exception:
+            api_key = None
+    if not api_key:
+        raise RuntimeError(
+            "Configure GROQ_API_KEY no arquivo .env ou nos secrets do Streamlit."
+        )
 
     model = os.getenv("GROQ_MODEL", DEFAULT_MODEL)
     payload = {
@@ -142,9 +150,8 @@ def _groq(messages, max_tokens=1200, temperature=0):
 @st.cache_data(ttl=300, show_spinner=False)
 def _get_schema(_engine):
     """
-    Descobre automaticamente tabelas, views, colunas e chaves estrangeiras
-    em todos os schemas de negócio acessíveis ao usuário da conexão.
-    Exclui apenas schemas internos do PostgreSQL.
+    Descobre tabelas, views, colunas e chaves estrangeiras somente nos cinco
+    schemas de negócio autorizados para o InsightsAI.
     """
     columns_query = text("""
         SELECT
@@ -157,7 +164,7 @@ def _get_schema(_engine):
         JOIN information_schema.tables t
           ON t.table_schema = c.table_schema
          AND t.table_name = c.table_name
-        WHERE c.table_schema NOT IN ('information_schema', 'pg_catalog')
+        WHERE c.table_schema = ANY(:business_schemas)
           AND c.table_schema NOT LIKE 'pg_toast%'
           AND c.table_schema NOT LIKE 'pg_temp_%'
           AND t.table_type IN ('BASE TABLE', 'VIEW', 'FOREIGN')
@@ -181,13 +188,14 @@ def _get_schema(_engine):
           ON ccu.constraint_name = tc.constraint_name
          AND ccu.constraint_schema = tc.constraint_schema
         WHERE tc.constraint_type = 'FOREIGN KEY'
-          AND tc.table_schema NOT IN ('information_schema', 'pg_catalog')
+          AND tc.table_schema = ANY(:business_schemas)
         ORDER BY tc.table_schema, tc.table_name, kcu.ordinal_position
     """)
 
     with _engine.connect() as connection:
-        column_rows = connection.execute(columns_query).mappings().all()
-        fk_rows = connection.execute(fk_query).mappings().all()
+        params = {"business_schemas": sorted(BUSINESS_SCHEMAS)}
+        column_rows = connection.execute(columns_query, params).mappings().all()
+        fk_rows = connection.execute(fk_query, params).mappings().all()
 
     tables = {}
     allowed_schemas = set()
@@ -631,9 +639,19 @@ def _clean_and_validate_sql(raw_sql, allowed_schemas=None):
     _validate_sql_structure(sql)
 
     # Evita acesso a schemas fora da área de negócio.
+    # EXTRACT usa a palavra FROM dentro de uma expressão (EXTRACT(YEAR FROM
+    # nf.data_venda)); isso não é uma cláusula FROM nem uma referência a schema.
+    # Retiramos essas expressões da varredura para não interpretar o alias nf
+    # como se fosse o nome de um schema.
+    sql_for_schema_scan = re.sub(
+        r"\bEXTRACT\s*\([^)]*\)",
+        " ",
+        sql,
+        flags=re.IGNORECASE,
+    )
     referenced = re.findall(
         r"\b(?:from|join)\s+([a-zA-Z_][\w$]*)\.([a-zA-Z_][\w$]*)",
-        sql,
+        sql_for_schema_scan,
         flags=re.IGNORECASE,
     )
     allowed = {s.lower() for s in (allowed_schemas or [])}
@@ -2403,6 +2421,130 @@ def _is_payment_question(question):
 
 
 
+def _is_monthly_sales_comparison_question(question):
+    """Detecta comparação de faturamento mês a mês entre dois anos explícitos."""
+    q = _normalize_search_text(question)
+    years = _extract_year_bounds(question)
+    asks_monthly = any(term in q for term in (
+        "mensal", "por mes", "mes a mes", "meses", "12 meses",
+        "janeiro a dezembro", "de janeiro a dezembro",
+    ))
+    asks_comparison = any(term in q for term in (
+        "compar", "variacao", "crescimento", "evolucao", "ano contra ano",
+        "em relacao", " versus ", " vs ",
+    ))
+    asks_revenue = any(term in q for term in (
+        "faturamento", "receita", "valor vendido", "vendas",
+    ))
+    return bool(years and years[0] != years[1] and asks_monthly and asks_revenue and asks_comparison)
+
+
+def _answer_monthly_sales_comparison(question, allowed_schemas):
+    """Compara faturamento mensal de dois anos, com agregação segura por nota."""
+    years = _extract_year_bounds(question)
+    if not years or years[0] == years[1]:
+        raise ValueError("Informe dois anos diferentes, por exemplo 2024 e 2025.")
+    year_a, year_b = years
+    first_year, last_year = min(year_a, year_b), max(year_a, year_b)
+    next_year = last_year + 1
+
+    sql = f"""
+WITH meses AS (
+    SELECT generate_series(1, 12)::integer AS numero_mes
+), faturamento_mensal AS (
+    SELECT
+        EXTRACT(YEAR FROM nf.data_venda)::integer AS ano,
+        EXTRACT(MONTH FROM nf.data_venda)::integer AS numero_mes,
+        COALESCE(SUM(i.valor_venda_real), 0) AS faturamento
+    FROM vendas.nota_fiscal nf
+    JOIN vendas.item_nota_fiscal i
+      ON i.id_nota_fiscal = nf.id
+    WHERE nf.data_venda >= DATE '{first_year}-01-01'
+      AND nf.data_venda < DATE '{next_year}-01-01'
+    GROUP BY
+        EXTRACT(YEAR FROM nf.data_venda)::integer,
+        EXTRACT(MONTH FROM nf.data_venda)::integer
+)
+SELECT
+    m.numero_mes,
+    COALESCE(MAX(f.faturamento) FILTER (WHERE f.ano = {year_a}), 0) AS faturamento_{year_a},
+    COALESCE(MAX(f.faturamento) FILTER (WHERE f.ano = {year_b}), 0) AS faturamento_{year_b}
+FROM meses m
+LEFT JOIN faturamento_mensal f
+  ON f.numero_mes = m.numero_mes
+GROUP BY m.numero_mes
+ORDER BY m.numero_mes
+""".strip()
+    executed, columns, rows = _execute_read_only(sql, allowed_schemas=allowed_schemas)
+
+    month_names = [
+        "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+        "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+    ]
+    total_a = Decimal("0")
+    total_b = Decimal("0")
+    prepared = []
+    for row in rows:
+        a = Decimal(str(row.get(f"faturamento_{year_a}") or 0))
+        b = Decimal(str(row.get(f"faturamento_{year_b}") or 0))
+        total_a += a
+        total_b += b
+        variation = None if a == 0 else ((b - a) / a) * Decimal("100")
+        prepared.append({"month": int(row["numero_mes"]), "a": a, "b": b, "variation": variation})
+
+    def money(value):
+        value = value.quantize(Decimal("0.01"))
+        return "R$ " + f"{value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+    def pct(value):
+        if value is None:
+            return "—"
+        sign = "+" if value > 0 else ""
+        return sign + f"{value.quantize(Decimal('0.01')):.2f}%".replace(".", ",")
+
+    lines = [
+        f"**Comparação do faturamento mensal — {year_a} x {year_b}**",
+        "",
+        "| Mês | Faturamento " + str(year_a) + " | Faturamento " + str(year_b) + " | Variação " + str(year_b) + " vs. " + str(year_a) + " |",
+        "|---|---:|---:|---:|",
+    ]
+    for item in prepared:
+        lines.append(
+            f"| {month_names[item['month'] - 1]} | {money(item['a'])} | "
+            f"{money(item['b'])} | {pct(item['variation'])} |"
+        )
+
+    annual_variation = None if total_a == 0 else ((total_b - total_a) / total_a) * Decimal("100")
+    lines.extend([
+        "",
+        f"**Total de {year_a}:** {money(total_a)}  ",
+        f"**Total de {year_b}:** {money(total_b)}  ",
+        f"**Variação total:** {pct(annual_variation)}",
+        "",
+        "**Meses com maior crescimento percentual**",
+    ])
+    ranked = [item for item in prepared if item["variation"] is not None]
+    ranked.sort(key=lambda item: item["variation"], reverse=True)
+    if ranked:
+        for item in ranked[:3]:
+            lines.append(
+                f"- {month_names[item['month'] - 1]}: {pct(item['variation'])} "
+                f"({money(item['a'])} para {money(item['b'])})."
+            )
+    else:
+        lines.append("- Não foi possível calcular crescimento percentual porque a base do primeiro ano é zero em todos os meses.")
+
+    lines.extend([
+        "",
+        "**Critério de cálculo**",
+        "- Faturamento = soma de `vendas.item_nota_fiscal.valor_venda_real`, vinculada à nota por `id_nota_fiscal`.",
+        "- O mês de referência é `vendas.nota_fiscal.data_venda`; o período considera os anos-calendário completos.",
+        "- Meses sem faturamento aparecem com R$ 0,00. Quando o primeiro ano tem valor zero, a variação percentual daquele mês é apresentada como não calculável (—).",
+        "- A variação percentual é `(faturamento do segundo ano - faturamento do primeiro ano) / faturamento do primeiro ano × 100`.",
+    ])
+    return "\n".join(lines), executed, _zero_usage()
+
+
 def _is_integrated_monthly_sales_finance_question(question):
     """Detecta análise mensal que combina vendas e títulos financeiros."""
     q = _normalize_search_text(question)
@@ -2862,6 +3004,10 @@ def _answer(question, context_builder, data_min, data_max, history):
     # que a IA reutilize o total em aberto como se fosse apenas o saldo não vencido.
     if _is_current_receivables_question(question):
         return _answer_current_receivables(allowed_schemas)
+
+    # Comparação de faturamento mês a mês entre dois anos: cálculo determinístico.
+    if _is_monthly_sales_comparison_question(question):
+        return _answer_monthly_sales_comparison(question, allowed_schemas)
 
     # Análise integrada mensal: deve preceder rankings para que o ano (ex. 2025)
     # e a palavra "clientes" nunca desviem a pergunta para Top 5.
