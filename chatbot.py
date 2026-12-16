@@ -3164,10 +3164,10 @@ def renderizar_chatbot(
 
     col_info, col_action = st.columns([4, 1])
     with col_info:
-        st.markdown("**Assistente InsightsAI · Analista de dados**")
+        st.markdown("**Assistente InsightsAI - Analista de dados**")
         st.caption(
-            "Consulta aos dados de todos os schemas de negócio acessíveis no PostgreSQL. "
-            "Somente leitura; o banco executa os cálculos."
+            "Consulta aos dados dos schemas de negocio disponiveis no PostgreSQL. "
+            "Acesso somente leitura; o banco executa os calculos."
         )
     with col_action:
         if st.button("Limpar conversa", key="insightsai_limpar_chat", use_container_width=True):
