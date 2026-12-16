@@ -925,7 +925,7 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-col_categoria, col_pagamento = st.columns([1.5, 1])
+col_categoria = st.container()
 
 vendas_categoria = (
     df.groupby("categoria", as_index=False)
@@ -966,17 +966,6 @@ with col_categoria:
         config={"displayModeBar": False}
     )
 
-with col_pagamento:
-    st.markdown('<div class="panel">', unsafe_allow_html=True)
-    st.markdown('<div class="panel-title">COBERTURA DO DATA WAREHOUSE</div>',
-                unsafe_allow_html=True)
-    st.markdown(
-        "A estrutura atual do DW contém fatos de vendas e dimensões de "
-        "tempo, produto, cliente e vendedor. Não há dimensão de forma de "
-        "pagamento disponível para uma análise confiável.",
-        unsafe_allow_html=True
-    )
-    st.markdown('</div>', unsafe_allow_html=True)
 
 
 # ============================================================
